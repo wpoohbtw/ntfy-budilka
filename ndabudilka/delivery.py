@@ -5,7 +5,8 @@ import logging
 import time
 
 from .notifications import DeliveryError, Notification, NotificationSender
-from .rules import night_active, priority_for
+from .notifications.pushover import disable_push
+from .rules import muted, night_active, priority_for
 from .storage import Database
 
 log = logging.getLogger(__name__)
@@ -13,7 +14,8 @@ TELEGRAM_ALERT_DELAY = 5
 
 
 class DeliveryWorker:
-    def __init__(self, db: Database, sender: NotificationSender, telegram_alerts=None):
+    def __init__(self, db: Database, sender: NotificationSender, telegram_alerts=None, push=None, bot=None):
+        self.push, self.bot = push, bot
         self.db = db
         self.sender = sender
         self.telegram_alerts = telegram_alerts
@@ -21,7 +23,7 @@ class DeliveryWorker:
 
     async def deliver(self, item, now: datetime | None = None):
         user = self.db.user(item["user_id"])
-        if (not user or not user["granted"] or not user["enabled"]
+        if (not user or not user["granted"] or not user["enabled"] or muted(user)
                 or not self.db.has_source(item["chat_id"], item["topic_id"])
                 or time.time() - item["created_at"] > 3600):
             self.db.finish(item["id"], "cancelled")
@@ -29,7 +31,8 @@ class DeliveryWorker:
                      item["id"], item["title"])
             return
         destination = json.loads(user["destination"])
-        if not destination:
+        use_push = user["provider"] == "pushover"
+        if not use_push and not destination:
             self.db.finish(item["id"], "cancelled")
             log.info("Уведомление отменено: id=%s; подключение не настроено", item["id"])
             return
@@ -37,8 +40,33 @@ class DeliveryWorker:
         log.info("Отправка уведомления: id=%s источник=%r получатель=%s сообщение=%s приоритет=%s попытка=%s",
                  item["id"], item["title"], user["id"], item["message_id"], notification.priority, item["attempts"] + 1)
         try:
-            await self.sender.send(destination, notification)
+            if use_push:
+                try:
+                    def still_active():
+                        current = self.db.user(user["id"])
+                        return (current["provider"] == "pushover" and current["granted"]
+                                and current["enabled"] and not muted(current)
+                                and self.db.is_pending(item["id"]))
+
+                    if await self.push.send(user, notification, check=still_active) is None:
+                        # A queued request lost its slot to a mode change. Re-read on the next pass.
+                        return
+                except DeliveryError as error:
+                    log.warning("Pushover: получатель=%s; %s", user["id"], error)
+                    await disable_push(self.db, self.bot, user, error)
+                    current = self.db.user(user["id"])
+                    if not self.db.is_pending(item["id"]):
+                        return
+                    if current["provider"] == "ntfy" and json.loads(current["destination"]):
+                        # Recheck access, pause, source and the current destination before fallback.
+                        await self.deliver(item, now)
+                        return
+                    raise
+            else:
+                await self.sender.send(destination, notification)
         except DeliveryError as error:
+            if not self.db.is_pending(item["id"]):
+                return
             attempts = item["attempts"] + 1
             self.db.update_user(user["id"], last_error=str(error))
             if error.retryable and attempts < 6:
@@ -49,11 +77,15 @@ class DeliveryWorker:
                 self.db.finish(item["id"], "failed")
                 log.error("Уведомление не доставлено: id=%s источник=%r попыток=%s; %s", item["id"], item["title"], attempts, error)
         else:
+            if not self.db.is_pending(item["id"]):
+                return
             self.db.finish(item["id"], "sent")
             self.db.update_user(user["id"], last_error="")
             log.info("Уведомление доставлено: id=%s источник=%r получатель=%s приоритет=%s",
                      item["id"], item["title"], user["id"], notification.priority)
-            if self.telegram_alerts:
+            current = self.db.user(user["id"])
+            if (not use_push and self.telegram_alerts and current["provider"] == "ntfy"
+                    and current["enabled"] and current["granted"] and not muted(current)):
                 try:
                     await self.telegram_alerts.notify(
                         user["id"], item["title"], night_active(user, now),

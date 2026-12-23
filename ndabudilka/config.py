@@ -20,6 +20,9 @@ class Config:
     allow_private_hosts: bool = False
     allow_http: bool = False
 
+    pushover_app_token: str = field(default="", repr=False)
+    pushover_user_key: str = field(default="", repr=False)
+
     @classmethod
     def load(cls) -> "Config":
         load_dotenv(ROOT / ".env", encoding="utf-8-sig")
@@ -60,5 +63,7 @@ class Config:
             string_session=os.getenv("TELETHON_STRING_SESSION", "").strip(),
             database_path=path("DATABASE_PATH", "data/bot.sqlite3"),
             allow_private_hosts=flag("NTFY_ALLOW_PRIVATE_HOSTS"),
+            pushover_app_token=os.getenv("PUSHOVER_APP_TOKEN", "").strip(),
+            pushover_user_key=os.getenv("PUSHOVER_USER_KEY", "").strip(),
             allow_http=flag("NTFY_ALLOW_HTTP"),
         )

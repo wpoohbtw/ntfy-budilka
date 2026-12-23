@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import re
+import time
 
 MOSCOW = timezone(timedelta(hours=3), "МСК")
 DEFAULT_WORDS = ["SHORT", "LONG", "шорт", "лонг"]
@@ -58,7 +59,13 @@ def night_active(user, now: datetime | None = None) -> bool:
     return start <= minute < end if start < end else minute >= start or minute < end
 
 
+def muted(user) -> bool:
+    return user["mute_until"] == -1 or user["mute_until"] > time.time()
+
+
 def priority_for(user, now: datetime | None = None) -> int:
+    if "quiet_until" in user.keys() and user["quiet_until"] > (now.timestamp() if now else time.time()):
+        return user["quiet_priority"]
     return user["night_priority"] if night_active(user, now) else 5
 
 

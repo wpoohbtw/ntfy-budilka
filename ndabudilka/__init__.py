@@ -1,1 +1,1 @@
-"""Telegram keyword notifications through ntfy."""
+"""Telegram keyword notifications through ntfy or Pushover."""

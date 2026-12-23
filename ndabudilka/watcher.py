@@ -7,7 +7,7 @@ from telethon import TelegramClient, events, functions, types, utils
 from telethon.errors import FloodWaitError, RPCError
 
 from .delivery import DeliveryWorker
-from .rules import clip_utf8, match_words, message_topic
+from .rules import clip_utf8, match_words, message_topic, muted
 from .storage import Database
 
 log = logging.getLogger(__name__)
@@ -81,7 +81,8 @@ class Watcher:
         link = "https://t.me/c/" + path
         queued = 0
         for user in self.db.users():
-            if user["enabled"] and json.loads(user["destination"]):
+            if (user["enabled"] and not muted(user)
+                    and (user["provider"] == "pushover" or json.loads(user["destination"]))):
                 queued += self.db.enqueue(user["id"], chat_id, message.id, topic_id, source["title"], body, link)
         if queued:
             log.info("Найден сигнал: источник=%r режим=%s chat_id=%s сообщение=%s получателей=%s",

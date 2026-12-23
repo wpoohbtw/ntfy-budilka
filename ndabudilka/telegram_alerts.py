@@ -107,6 +107,11 @@ class TelegramAlertRepeater:
             if self._states.get(token) is state:
                 self._states.pop(token, None)
 
+    def silence(self, user_id: int):
+        for state in self._states.values():
+            if state.user_id == user_id:
+                state.hidden.set()
+
     async def hide(self, user_id: int, message_id: int, token: str):
         state = self._states.get(token)
         if state and state.user_id == user_id:

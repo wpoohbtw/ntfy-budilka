@@ -1,4 +1,6 @@
 import asyncio
+from datetime import datetime
+import time
 from html import escape
 import json
 import logging
@@ -7,12 +9,13 @@ import secrets
 from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from .config import Config
 from .notifications import DeliveryError, Notification
 from .notifications.ntfy import NtfySender, parse_destination, validate_token
-from .rules import format_time, parse_schedule, parse_source, parse_words, priority_for
+from .notifications.pushover import PushoverSender, disable_push, valid_key
+from .rules import MOSCOW, muted, format_time, parse_schedule, parse_source, parse_words, priority_for
 from .storage import Database
 from .sources import SourceCatalog
 from .watcher import Watcher
@@ -28,9 +31,60 @@ PRIORITY_HELP = (
     "Это стандартное поведение ntfy на Android. На вашем телефоне оно зависит от ОС, "
     "настроек приложения и режима «Не беспокоить»."
 )
+PUSH_HELP = (
+    "1 — только запись в приложении, без оповещения.\n"
+    "2 — без звука и вибрации, возможен баннер.\n"
+    "3 — обычный, учитывает тихие часы Pushover.\n"
+    "4 — высокий, игнорирует тихие часы Pushover.\n"
+    "5 — как 4, с аварийными повторами, если они включены.\n"
+    "Звук и вибрация зависят от разрешений телефона."
+)
+
+
+def priority_help(user):
+    if user["provider"] == "ntfy":
+        return PRIORITY_HELP
+    repeats = (f"раз в {user['push_retry']} сек. до подтверждения, максимум "
+               f"{user['push_expire'] // 60} мин. или 50 повторов" if user["push_repeat"] else "выключены")
+    return f"Pushover\n{PUSH_HELP}\nПовторы уровня 5: {repeats}."
+
+
+def mode_status(user):
+    def until(value):
+        return datetime.fromtimestamp(value, MOSCOW).strftime("%d.%m %H:%M МСК")
+
+    lines = []
+    if muted(user):
+        end = "до /unmute" if user["mute_until"] == -1 else "до " + until(user["mute_until"])
+        lines.append("🔇 Пауза " + end)
+    if user["quiet_until"] > time.time():
+        lines.append(f"Временный уровень {user['quiet_priority']} до {until(user['quiet_until'])} · сброс /tiho")
+    if user["push_error"]:
+        lines.append("⚠️ Pushover недоступен. " + escape(user["push_error"]))
+    return "".join(line + "\n" for line in lines)
+
+
+async def register_commands(bot):
+    scope = BotCommandScopeAllPrivateChats()
+    try:
+        existing = await bot.get_my_commands(scope=scope) or await bot.get_my_commands()
+        commands = {c.command: c for c in existing}
+        for name, description in {
+            "start": "Открыть главное меню",
+            "mute": "Пауза в минутах — /mute 30 или /mute до включения",
+            "unmute": "Возобновить уведомления",
+            "tiho": "Уровень 1–5 и минуты — /tiho 2 60 или /tiho для сброса",
+        }.items():
+            commands[name] = BotCommand(command=name, description=description)
+        await bot.set_my_commands(list(commands.values()), scope=scope)
+    except TelegramAPIError as error:
+        log.warning("Не удалось обновить команды Telegram: %s", type(error).__name__)
+
+
 ADMIN_INPUTS = {"source", "channel", "group", "words_add", "words_remove", "grant", "revoke"}
 PICKER_ACTIONS = {"gpage": "groups", "gselect": "groups", "tpage": "topics", "tselect": "topics"}
 PROMPTS = {
+    "push_key": "Пришлите свой User Key из Pushover (30 символов). Не отправляйте токен приложения. Сообщение будет удалено.",
     "destination": "Пришлите название темы ntfy, например your-random-topic. Будет использован ntfy.sh. Можно также прислать полную ссылку на свой сервер.\nПри смене подключения старый токен будет сброшен.",
     "token": "Пришлите токен доступа ntfy. Он будет скрыт в интерфейсе; сообщение с токеном будет удалено.",
     "schedule": "Пришлите ночной период по Москве: 01:00-07:00. Можно пересекать полночь, например 23:00-08:00.",
@@ -67,7 +121,8 @@ class SerialPerUser(BaseMiddleware):
 
 class BotUI:
     def __init__(self, bot: Bot, db: Database, watcher: Watcher, sender: NtfySender, config: Config,
-                 telegram_alerts=None):
+                 telegram_alerts=None, push=None):
+        self.push = push or PushoverSender(config)
         self.bot, self.db, self.watcher, self.sender, self.config = bot, db, watcher, sender, config
         self.telegram_alerts = telegram_alerts
         self.catalog = SourceCatalog(watcher.client)
@@ -132,51 +187,121 @@ class BotUI:
                               [[("Проверить доступ", "home")]])
             return
         destination = json.loads(user["destination"])
+        active = user["provider"] == "pushover"
+        enabled = user["enabled"] and not muted(user)
         text = ("<b>НДА Будилка</b>\n\n"
-                f"{toggle(user['enabled'])} Уведомления\n"
-                f"{toggle(bool(destination))} ntfy подключён\n"
+                f"{toggle(enabled)} Уведомления\n"
+                f"Доставка: {'Pushover' if active else 'ntfy' if destination else 'не настроена'}\n"
+                f"{mode_status(user)}"
                 f"{toggle(user['night_enabled'])} Ночной режим\n"
                 f"Источников: {len(self.db.sources())} · Слов: {len(self.db.words())}\n"
                 f"Текущий приоритет: {priority_for(user)} из 5\n\n"
                 "Все пользователи получают сигналы из общего списка источников.")
         if notice:
             text += "\n\n" + escape(notice)
-        rows = [[(f"{toggle(user['enabled'])} Уведомления", "toggle:enabled")],
-                [("Подключение ntfy", "ntfy"), ("Ночной режим", "night")],
+        rows = [[(f"{toggle(enabled)} Уведомления", "toggle:enabled")],
+                [("Подключение ntfy", "ntfy"), ("Pushover", "push")],
+                [("Ночной режим", "night")],
                 [("Источники", "sources:0"), ("Кодовые слова", "words")],
                 [("Состояние", "status")]]
-        if destination:
+        if active or destination:
             rows.append([("Тест уведомления", "test")])
         if self.is_admin(uid):
             rows.append([("Администрирование", "admin")])
         await self.render(uid, text, rows)
 
     async def test_menu(self, uid: int, notice: str = ""):
-        if not json.loads(self.db.user(uid)["destination"]):
-            raise ValueError("Сначала настройте подключение ntfy.")
-        text = ("<b>Тест уведомления — выберите приоритет</b>\n\n" + PRIORITY_HELP
+        user = self.db.user(uid)
+        active = user["provider"] == "pushover"
+        if not active and not json.loads(user["destination"]):
+            raise ValueError("Сначала настройте ntfy или Pushover.")
+        text = ("<b>Тест уведомления — выберите приоритет</b>\n\n" + priority_help(user)
                 + "\n\nНажатие кнопки отправит один тест с выбранным приоритетом, "
-                "даже при включённом ночном режиме или паузе уведомлений. Ваши настройки не изменятся.")
+                "даже при включённом ночном режиме или паузе уведомлений. При отказе Pushover бот переключится на ntfy.")
         if notice:
             text += "\n\n" + escape(notice)
         await self.render(uid, text, [[(label, f"test:{n}")] for n, label in PRIORITIES.items()]
-                          + [[("‹ Подключение ntfy", "ntfy"), ("Главное меню", "home")]])
+                          + [[("‹ Pushover", "push") if active else ("‹ Подключение ntfy", "ntfy"), ("Главное меню", "home")]])
 
     async def ntfy(self, uid: int, notice: str = ""):
-        destination = json.loads(self.db.user(uid)["destination"])
+        user = self.db.user(uid)
+        destination = json.loads(user["destination"])
+        active = user["provider"] == "ntfy"
         link = destination.get("server", "") + "/" + destination.get("topic", "") if destination else "не настроено"
         text = (f"<b>Подключение ntfy</b>\nТема: <code>{escape(link)}</code>\n"
                 f"Токен: {'задан (скрыт)' if destination.get('token') else 'не задан'}\n\n"
-                "Подпишитесь на эту же тему в приложении ntfy. Для открытого сервера токен необязателен. "
+                "Установите ntfy с https://ntfy.sh и подпишитесь на ту же тему в приложении. Для открытого сервера токен необязателен. "
                 "Используйте непредсказуемое имя темы или тему с ограничением доступа.")
         if notice:
             text += "\n\n" + escape(notice)
         rows = [[("Указать тему / ссылку", "input:destination")]]
         if destination:
             rows.extend([[("Указать токен", "input:token"), ("Убрать токен", "clear_token")],
-                         [("Тест уведомления", "test")], [("Отключить ntfy", "disconnect")]])
+                         [("Тест уведомления", "test") if active else ("Включить ntfy", "use_ntfy")],
+                         [("Отключить ntfy", "disconnect")]])
+        if not active:
+            text += "\n\nСейчас активен Pushover. Сохранённая тема используется как резерв."
         rows.append([("‹ Главное меню", "home")])
         await self.render(uid, text, rows)
+
+    async def push_menu(self, uid, notice=""):
+        user = self.db.user(uid)
+        active = user["provider"] == "pushover"
+        key = self.push.key(user)
+        text = ("<b>Pushover</b> · " + ("выбран" if active else "не выбран") + "\n"
+                + mode_status(user)
+                + f"Личный ключ: {'задан' if key else 'не задан'}\n"
+                + f"Резерв ntfy: {'настроен' if json.loads(user['destination']) else 'нет'}\n\n"
+                "1. Установите Pushover с https://pushover.net и создайте аккаунт.\n"
+                "2. Зарегистрируйте телефон и разрешите уведомления.\n"
+                "3. Скопируйте Your User Key с сайта и укажите его здесь, если ключ ещё не задан.\n"
+                "4. Нажмите «Проверить и включить», затем отправьте тест.\n\n"
+                "Telegram-повторы отключены для Pushover. При отказе включится ntfy, если настроен.\n\n"
+                + PUSH_HELP)
+        rows = []
+        if not (self.is_admin(uid) and self.config.pushover_user_key):
+            rows.append([("Указать личный ключ", "input:push_key")])
+            if key:
+                rows.append([("Удалить ключ", "forget_push")])
+        if key:
+            rows.append([("Проверить и включить", "use_push")])
+        if active:
+            rows.append([("Тест Pushover", "test")])
+        rows.extend([[("Повторы уровня 5", "repeats")], [("Настроить ntfy", "ntfy"), ("Главное меню", "home")]])
+        await self.render(uid, text + ("\n\n" + escape(notice) if notice else ""), rows)
+
+    async def repeats(self, uid):
+        user = self.db.user(uid)
+        rows = [[(f"{toggle(user['push_repeat'])} Повторы уровня 5", "repeat_toggle")],
+                [(f"{n} сек.", f"retry:{n}") for n in (30, 60, 120, 300)],
+                [(f"{n} мин.", f"expire:{n}") for n in (5, 10, 30, 60)],
+                [("‹ Pushover", "push")]]
+        await self.render(uid, "<b>Pushover · уровень 5</b>\n\n"
+                          "Pushover повторяет сигнал до подтверждения в приложении, окончания времени "
+                          "или 50 повторов. /mute не отменяет уже переданный сигнал. "
+                          "Без повторов уровень 5 работает как 4.\n\n"
+                          f"Интервал: {user['push_retry']} сек.\nСрок: {user['push_expire'] // 60} мин.", rows)
+
+    async def activate_push(self, uid, key=None):
+        user = self.db.user(uid)
+        try:
+            await self.push.validate(key or self.push.key(user))
+        except DeliveryError as error:
+            if key is None:
+                await disable_push(self.db, self.bot, user, error)
+                if user["provider"] != "pushover":
+                    self.db.update_user(uid, push_error=str(error))
+            await self.push_menu(uid, str(error))
+            return
+        if not self.db.user(uid)["granted"]:
+            return
+        if key:
+            self.db.cancel_user_deliveries(uid)
+            self.db.update_user(uid, push_key=key)
+        self.db.update_user(uid, provider="pushover", push_error="", last_error="")
+        if self.telegram_alerts:
+            self.telegram_alerts.silence(uid)
+        await self.push_menu(uid, "Pushover включён. Проверьте доставку тестом.")
 
     async def night(self, uid: int):
         user = self.db.user(uid)
@@ -185,7 +310,7 @@ class BotUI:
                           f"Период: {format_time(user['night_start'])}–{format_time(user['night_end'])} МСК\n"
                           f"Приоритет ночью: {PRIORITIES[user['night_priority']]}\n\n"
                           "Вне периода — 5 (максимальный). Приоритеты 1–2 предназначены для тихих уведомлений. "
-                          "Настройки звука зависят также от телефона.",
+                          "При /tiho действует временный уровень.\n\n" + priority_help(user),
                           [[(f"{toggle(user['night_enabled'])} Ночной режим", "toggle:night_enabled")],
                            [("Изменить время", "input:schedule")],
                            [("Приоритет ночью", "priorities")], [("‹ Главное меню", "home")]])
@@ -316,6 +441,7 @@ class BotUI:
         counts = self.db.counts(uid)
         user = self.db.user(uid)
         await self.render(uid, "<b>Состояние</b>\n\n"
+                          f"Сервис: {user['provider']}\n{mode_status(user)}"
                           f"Аккаунт чтения: {'подключён' if self.watcher.client.is_connected() else 'нет соединения'}\n"
                           f"В очереди: {counts.get('pending', 0)}\nДоставлено: {counts.get('sent', 0)}\n"
                           f"Не доставлено: {counts.get('failed', 0)}\n"
@@ -340,16 +466,53 @@ class BotUI:
         await self.render(uid, "<b>Подтвердите изменение</b>\n\n" + escape(description),
                           [[("Сохранить", f"save:{nonce}"), ("Отмена", "home")]])
 
+    def set_mode(self, uid, command, args):
+        def minutes(value):
+            if not value.isdecimal() or len(value) > 8 or int(value) < 1:
+                raise ValueError("Укажите положительное целое число минут (до 8 цифр).")
+            return time.time() + 60 * int(value)
+
+        if command == "/mute" and len(args) <= 1:
+            self.db.update_user(uid, mute_until=minutes(args[0]) if args else -1)
+            self.db.cancel_user_deliveries(uid)
+            if self.telegram_alerts:
+                self.telegram_alerts.silence(uid)
+            return "Пауза включена. Для возврата — /unmute."
+        if command == "/unmute" and not args:
+            self.db.update_user(uid, enabled=1, mute_until=0)
+            return "Уведомления включены."
+        if command == "/tiho":
+            if not args:
+                self.db.update_user(uid, quiet_priority=0, quiet_until=0)
+                return "Восстановлен обычный график."
+            if len(args) == 2 and args[0] in ("1", "2", "3", "4", "5"):
+                self.db.update_user(uid, quiet_priority=int(args[0]), quiet_until=minutes(args[1]))
+                return "Временный уровень установлен."
+        raise ValueError("Примеры: /mute 30, /mute, /unmute, /tiho 2 60, /tiho.")
+
     async def input_message(self, message: Message):
         uid = message.from_user.id
         user = self.db.user(uid)
         await self.delete(uid, message.message_id)
-        if not user or not user["main_message_id"]:
-            return  # /start is the only operation that creates a main message.
+        if not user:
+            return
         kind = user["pending"]
         await self.clear_input(uid)
         if not self.db.user(uid)["granted"]:
             await self.home(uid)
+            return
+        parts = (message.text or "").split()
+        if parts and parts[0].split("@")[0] in {"/mute", "/unmute", "/tiho"}:
+            try:
+                notice = self.set_mode(uid, parts[0].split("@")[0], parts[1:])
+            except ValueError as error:
+                notice = str(error)
+            if user["main_message_id"]:
+                await self.home(uid, notice)
+            else:
+                await self.bot.send_message(uid, notice + " Меню — /start.")
+            return
+        if not user["main_message_id"]:
             return
         if not kind:
             await self.home(uid, "Выберите действие кнопкой в меню.")
@@ -372,6 +535,12 @@ class BotUI:
                               [[("Повторить ввод", f"input:{kind}")], [("Отмена", "home")]])
 
     async def parse_input(self, uid: int, kind: str, text: str):
+        if kind == "push_key":
+            if self.is_admin(uid) and self.config.pushover_user_key:
+                raise ValueError("Ключ администратора задаётся в .env.")
+            if not valid_key(text.strip()):
+                raise ValueError("Нужен личный ключ Pushover из 30 латинских букв и цифр.")
+            return text.strip(), "Проверить ключ и включить Pushover? Старые ожидающие сигналы отменятся."
         if kind == "destination":
             value = parse_destination(text, self.config.allow_http, self.config.allow_private_hosts)
             return value, "Подключить ntfy: " + value["server"] + "/" + value["topic"] + "\nСтарый токен будет сброшен."
@@ -414,8 +583,18 @@ class BotUI:
         kind, value = draft["kind"], draft["value"]
         if kind in ADMIN_INPUTS | {"remove"} and not self.is_admin(uid):
             raise ValueError("Это действие доступно только администратору.")
+        if kind == "push_key":
+            await self.activate_push(uid, value)
+            return
+        if kind == "forget_push":
+            if self.db.user(uid)["provider"] == "pushover":
+                self.db.cancel_user_deliveries(uid)
+            self.db.update_user(uid, provider="ntfy", push_key="", push_error="")
+            await self.home(uid, "Личный ключ Pushover удалён.")
+            return
         if kind == "destination":
-            self.db.cancel_user_deliveries(uid)
+            if self.db.user(uid)["provider"] == "ntfy":
+                self.db.cancel_user_deliveries(uid)
             self.db.update_user(uid, destination=json.dumps(value), last_error="")
         elif kind in {"token", "clear_token"}:
             destination = json.loads(self.db.user(uid)["destination"])
@@ -424,7 +603,8 @@ class BotUI:
             destination["token"] = value if kind == "token" else ""
             self.db.update_user(uid, destination=json.dumps(destination), last_error="")
         elif kind == "disconnect":
-            self.db.cancel_user_deliveries(uid)
+            if self.db.user(uid)["provider"] == "ntfy":
+                self.db.cancel_user_deliveries(uid)
             self.db.update_user(uid, destination="{}", last_error="")
         elif kind == "schedule":
             self.db.update_user(uid, night_start=value[0], night_end=value[1])
@@ -510,6 +690,23 @@ class BotUI:
                 await self.home(uid)
             elif action == "ntfy":
                 await self.ntfy(uid)
+            elif action == "push":
+                await self.push_menu(uid)
+            elif action == "use_push":
+                await self.activate_push(uid)
+            elif action == "forget_push" and user["push_key"]:
+                await self.preview(uid, action, None, "Удалить ключ Pushover и перейти на ntfy?")
+            elif action == "use_ntfy" and json.loads(user["destination"]):
+                self.db.update_user(uid, provider="ntfy", last_error="")
+                await self.ntfy(uid, "Включён ntfy.")
+            elif action in {"repeats", "repeat_toggle", "retry", "expire"}:
+                if action == "repeat_toggle":
+                    self.db.update_user(uid, push_repeat=int(not user["push_repeat"]))
+                elif action == "retry" and arg in {"30", "60", "120", "300"}:
+                    self.db.update_user(uid, push_retry=int(arg))
+                elif action == "expire" and arg in {"5", "10", "30", "60"}:
+                    self.db.update_user(uid, push_expire=60 * int(arg))
+                await self.repeats(uid)
             elif action == "night":
                 await self.night(uid)
             elif action == "sources":
@@ -567,15 +764,19 @@ class BotUI:
                 await self.save(uid, draft)
             elif action == "toggle" and arg in {"enabled", "night_enabled"}:
                 new_value = int(not user[arg])
-                self.db.update_user(uid, **{arg: new_value})
                 if arg == "enabled":
+                    new_value = int(not user[arg] or muted(user))
+                    self.db.update_user(uid, enabled=new_value, mute_until=0)
                     if not new_value:
                         self.db.cancel_user_deliveries(uid)
+                        if self.telegram_alerts:
+                            self.telegram_alerts.silence(uid)
                     await self.home(uid)
                 else:
+                    self.db.update_user(uid, night_enabled=new_value)
                     await self.night(uid)
             elif action == "priorities":
-                await self.render(uid, "<b>Выберите приоритет ночью</b>\n\n" + PRIORITY_HELP,
+                await self.render(uid, "<b>Выберите приоритет ночью</b>\n\n" + priority_help(user),
                                   [[(f"{toggle(user['night_priority'] == n)} {label}", f"priority:{n}")]
                                    for n, label in PRIORITIES.items()] + [[("‹ Назад", "night")]])
             elif action == "priority" and arg in {"1", "2", "3", "4", "5"}:
@@ -589,11 +790,15 @@ class BotUI:
                     raise ValueError("Источник уже удалён.")
                 await self.preview(uid, "remove", source["id"], f"Удалить источник для всех пользователей?\n{source['title']}")
             elif action in {"clear_token", "disconnect"}:
-                await self.preview(uid, action, None, "Убрать токен ntfy?" if action == "clear_token" else "Отключить ntfy и отменить ожидающие уведомления?")
+                question = ("Убрать токен ntfy?" if action == "clear_token" else
+                            "Удалить резерв ntfy?" if user["provider"] == "pushover" else
+                            "Отключить ntfy и отменить ожидающие уведомления?")
+                await self.preview(uid, action, None, question)
             elif action == "test":
                 destination = json.loads(user["destination"])
-                if not destination:
-                    raise ValueError("Сначала настройте подключение ntfy.")
+                active = user["provider"] == "pushover"
+                if not active and not destination:
+                    raise ValueError("Сначала настройте ntfy или Pushover.")
                 if not arg:
                     await self.test_menu(uid)
                     return
@@ -602,11 +807,20 @@ class BotUI:
                 priority = int(arg)
                 log.info("Отправка тестового уведомления: получатель=%s приоритет=%s", uid, priority)
                 try:
-                    await self.sender.send(destination, Notification("НДА Будилка — тест", f"Проверочное уведомление. Приоритет: {PRIORITIES[priority]}.", priority))
+                    note = Notification("НДА Будилка — тест",
+                                        f"Проверочное уведомление. Приоритет: {PRIORITIES[priority]}.", priority)
+                    if active:
+                        await self.push.send(user, note)
+                    else:
+                        await self.sender.send(destination, note)
                 except DeliveryError as error:
                     log.warning("Тестовое уведомление не доставлено: получатель=%s; %s", uid, error)
                     self.db.update_user(uid, last_error=str(error))
-                    await self.test_menu(uid, str(error))
+                    if active:
+                        await disable_push(self.db, self.bot, user, error)
+                        await self.home(uid, "Тест Pushover не прошёл.")
+                    else:
+                        await self.test_menu(uid, str(error))
                 else:
                     log.info("Тестовое уведомление доставлено: получатель=%s приоритет=%s", uid, priority)
                     self.db.update_user(uid, last_error="")

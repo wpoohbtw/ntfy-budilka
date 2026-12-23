@@ -15,9 +15,10 @@ from .auth import ensure_authorized
 from .config import Config, ROOT
 from .delivery import DeliveryWorker
 from .notifications.ntfy import NtfySender
+from .notifications.pushover import PushoverSender
 from .storage import Database
 from .telegram_alerts import TelegramAlertRepeater
-from .ui import BotUI
+from .ui import BotUI, register_commands
 from .watcher import Watcher
 
 log = logging.getLogger("ndabudilka")
@@ -111,6 +112,7 @@ async def run(config: Config):
     db = Database(config.database_path, config.admin_id)
     bot = Bot(config.bot_token)
     sender = NtfySender(config.allow_private_hosts, config.allow_http)
+    push = PushoverSender(config)
     telegram_alerts = TelegramAlertRepeater(bot)
     tasks = []
     try:
@@ -119,13 +121,14 @@ async def run(config: Config):
         me = await client.get_me()
         if me.bot:
             raise ValueError("Нужна сессия пользовательского аккаунта Telethon, не бота.")
-        worker = DeliveryWorker(db, sender, telegram_alerts)
+        worker = DeliveryWorker(db, sender, telegram_alerts, push, bot)
         watcher = Watcher(client, db, worker)
         webhook = await bot.get_webhook_info()
         if webhook.url:
             raise ValueError("У бота настроен webhook. Отключите его перед запуском локального polling.")
+        await register_commands(bot)
         dispatcher = Dispatcher()
-        dispatcher.include_router(BotUI(bot, db, watcher, sender, config, telegram_alerts).router)
+        dispatcher.include_router(BotUI(bot, db, watcher, sender, config, telegram_alerts, push).router)
 
         async def disconnected():
             await client.disconnected
@@ -145,13 +148,14 @@ async def run(config: Config):
         await asyncio.gather(*tasks, return_exceptions=True)
         await client.disconnect()
         await telegram_alerts.close()
+        await push.close()
         await sender.close()
         await bot.session.close()
         db.close()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Telegram / ntfy: уведомления по кодовым словам")
+    parser = argparse.ArgumentParser(description="Telegram / ntfy / Pushover: уведомления по кодовым словам")
     parser.add_argument("--check", action="store_true", help="Проверить .env и наличие сессии без соединения с Telegram")
     args = parser.parse_args()
     configure_logging()

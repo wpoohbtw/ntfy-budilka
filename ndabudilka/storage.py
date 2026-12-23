@@ -8,6 +8,19 @@ import time
 from .rules import DEFAULT_WORDS
 
 
+USER_SETTINGS = {
+    "provider": "TEXT NOT NULL DEFAULT 'ntfy'",
+    "push_key": "TEXT NOT NULL DEFAULT ''",
+    "push_error": "TEXT NOT NULL DEFAULT ''",
+    "push_repeat": "INTEGER NOT NULL DEFAULT 1",
+    "push_retry": "INTEGER NOT NULL DEFAULT 30",
+    "push_expire": "INTEGER NOT NULL DEFAULT 600",
+    "mute_until": "REAL NOT NULL DEFAULT 0",
+    "quiet_until": "REAL NOT NULL DEFAULT 0",
+    "quiet_priority": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
 class Database:
     def __init__(self, path: Path | str, admin_id: int):
         if str(path) != ":memory:":
@@ -62,6 +75,11 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS delivery_due ON deliveries(state, next_attempt);
         """)
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(users)")}
+        with self.connection:
+            for name, definition in USER_SETTINGS.items():
+                if name not in columns:
+                    self.connection.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
         source_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(sources)")}
         if "trigger_mode" not in source_columns:
             self.execute("ALTER TABLE sources ADD COLUMN trigger_mode TEXT NOT NULL DEFAULT 'keywords' "
@@ -88,7 +106,7 @@ class Database:
         return self.connection.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
 
     def update_user(self, user_id: int, **values):
-        allowed = {"granted", "enabled", "destination", "night_enabled", "night_start", "night_end",
+        allowed = {*USER_SETTINGS, "granted", "enabled", "destination", "night_enabled", "night_start", "night_end",
                    "night_priority", "main_message_id", "prompt_message_id", "pending", "draft", "last_error"}
         if not values or not values.keys() <= allowed:
             raise ValueError("Unknown user settings")
@@ -186,6 +204,11 @@ class Database:
     def due(self, limit: int = 20):
         return self.connection.execute("SELECT * FROM deliveries WHERE state='pending' AND next_attempt<=? "
                                        "ORDER BY next_attempt,id LIMIT ?", (time.time(), limit)).fetchall()
+
+    def is_pending(self, delivery_id: int) -> bool:
+        return bool(self.connection.execute(
+            "SELECT 1 FROM deliveries WHERE id=? AND state='pending'", (delivery_id,)
+        ).fetchone())
 
     def finish(self, delivery_id: int, state: str):
         if state not in {"sent", "cancelled", "failed"}:
